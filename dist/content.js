@@ -23,6 +23,13 @@ let amountOfPlays = 0;
 let amountOfPlaysToSkip = 1;
 let currentShortId = null;
 let currentVideoElement = null;
+let finishToken = 0;
+let boundVideo = null;
+let boundSrc = "";
+let lastMediaTime = 0;
+let handledThisEnding = false;
+let advancing = false;
+let lastAdvanceAt = 0;
 let applicationIsOn = false;
 let scrollTimeout;
 const MAX_RETRIES = 15;
@@ -59,6 +66,9 @@ function startAutoScrolling() {
         amountOfPlays = 0;
         currentShortId = null;
         currentVideoElement = null;
+        boundVideo = null;
+        boundSrc = "";
+        handledThisEnding = false;
     }
     checkForNewShort();
 }
@@ -67,138 +77,237 @@ function stopAutoScrolling() {
     if (scrollTimeout) {
         clearTimeout(scrollTimeout);
     }
-    if (currentVideoElement) {
-        currentVideoElement.removeEventListener("ended", shortEnded);
-        currentVideoElement._hasEndEvent = false;
-    }
+    unbindShortWatcher(boundVideo);
+    boundVideo = null;
+    boundSrc = "";
     // Удаляем UI скорости при остановке
     if (!isShortsPage()) {
         removeSpeedUI();
     }
 }
-async function checkForNewShort() {
-    // Удаляем кнопку, если не на странице Shorts
+function unbindShortWatcher(video) {
+    if (video?._ytplusCleanup) {
+        video._ytplusCleanup();
+        video._ytplusCleanup = null;
+    }
+}
+function getShortsSequenceItems() {
+    const selectors = [
+        ".reel-video-in-sequence-new",
+        ".reel-video-in-sequence",
+        "ytd-reel-video-renderer",
+        "ytm-reel-video-renderer",
+    ];
+    for (const selector of selectors) {
+        const list = [...document.querySelectorAll(selector)];
+        if (list.length > 0) return list;
+    }
+    return [];
+}
+function isElementVisible(el) {
+    if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width >= 8 && rect.height >= 8 && rect.bottom > 0 && rect.top < window.innerHeight;
+}
+function getActiveShortVideo() {
+    const active = findActiveShortRenderer() || findActiveSequenceItem();
+    const inActive = active?.querySelector("video");
+    if (inActive) return inActive;
+    const videos = [
+        ...document.querySelectorAll("#shorts-player video, ytd-shorts video, ytm-shorts-lockup-view-model video, video"),
+    ];
+    const visible = videos.filter((video) => {
+        const rect = video.getBoundingClientRect();
+        return rect.width > 80 && rect.height > 80 && rect.bottom > 0 && rect.top < window.innerHeight;
+    });
+    return visible.find((video) => !video.paused && video.readyState >= 2) || pickVisibleElement(visible);
+}
+function findActiveSequenceItem() {
+    const items = getShortsSequenceItems();
+    if (!items.length) return null;
+    return items.find((el) =>
+        el.hasAttribute("is-active") ||
+        el.classList.contains("is-active") ||
+        el.querySelector(":scope > [is-active], [is-active]")
+    ) || pickVisibleElement(items.filter(isElementVisible)) || items[0];
+}
+function findNavButton(direction) {
+    const down = direction >= 0;
+    const id = down ? "navigation-button-down" : "navigation-button-up";
+    const hints = down
+        ? ["next", "след", "далее"]
+        : ["prev", "previous", "пред", "назад"];
+    const byId = deepQueryAll(`#${id} button`).filter(isElementVisible);
+    if (byId.length) return pickVisibleElement(byId);
+    const labeled = deepQueryAll("button").filter((button) => {
+        const label = `${button.getAttribute("aria-label") || ""} ${button.getAttribute("title") || ""}`.toLowerCase();
+        return hints.some((hint) => label.includes(hint)) && isElementVisible(button);
+    });
+    return pickVisibleElement(labeled);
+}
+function findShortsScroller() {
+    let node = findActiveSequenceItem() || document.querySelector("ytd-shorts");
+    while (node && node !== document.body && node !== document.documentElement) {
+        const style = getComputedStyle(node);
+        if (/(auto|scroll)/.test(style.overflowY) && node.scrollHeight > node.clientHeight + 40) {
+            return node;
+        }
+        node = node.parentElement;
+    }
+    return document.scrollingElement;
+}
+function scrollShortsFeed(direction) {
+    const delta = (direction >= 0 ? 1 : -1) * Math.round(window.innerHeight * 0.92);
+    const items = getShortsSequenceItems();
+    const active = findActiveSequenceItem();
+    const index = items.indexOf(active);
+    const next = index >= 0 ? items[index + (direction >= 0 ? 1 : -1)] : null;
+    if (next) {
+        next.scrollIntoView({ behavior: "auto", block: "start" });
+        return true;
+    }
+    const scroller = findShortsScroller();
+    if (scroller) {
+        scroller.scrollBy({ top: delta, behavior: "auto" });
+        return true;
+    }
+    return false;
+}
+function dispatchArrow(direction) {
+    const down = direction >= 0;
+    const key = down ? "ArrowDown" : "ArrowUp";
+    const keyCode = down ? 40 : 38;
+    const event = new KeyboardEvent("keydown", {
+        key,
+        code: key,
+        keyCode,
+        which: keyCode,
+        bubbles: true,
+        cancelable: true,
+    });
+    document.dispatchEvent(event);
+    window.dispatchEvent(event);
+}
+function goToAdjacentShort(direction = scrollDirection) {
+    if (!isShortsPage()) return false;
+    const now = Date.now();
+    if (now - lastAdvanceAt < 350) return false;
+    lastAdvanceAt = now;
+    advancing = true;
+    setTimeout(() => { advancing = false; }, 700);
+    const beforeSrc = getActiveShortVideo()?.currentSrc || getActiveShortVideo()?.src || "";
+    const beforePath = location.pathname;
+    const button = findNavButton(direction);
+    if (button) {
+        button.click();
+    } else {
+        dispatchArrow(direction);
+        scrollShortsFeed(direction);
+    }
+    setTimeout(() => {
+        if (!isShortsPage()) return;
+        const video = getActiveShortVideo();
+        const src = video?.currentSrc || video?.src || "";
+        if (beforeSrc && src === beforeSrc && location.pathname === beforePath) {
+            if (button) {
+                dispatchArrow(direction);
+            }
+            scrollShortsFeed(direction);
+        }
+    }, 650);
+    return true;
+}
+function disableShortLoop(video) {
+    if (!video) return;
+    video.loop = false;
+    if (video.hasAttribute("loop")) video.removeAttribute("loop");
+}
+function onShortProgress(token) {
+    if (token !== finishToken || !applicationIsOn || !isShortsPage()) return;
+    const video = currentVideoElement;
+    if (!video) return;
+    disableShortLoop(video);
+    const time = video.currentTime;
+    const duration = video.duration;
+    if (time < 0.35) handledThisEnding = false;
+    if (!isFinite(duration) || duration <= 0.3) {
+        lastMediaTime = time;
+        return;
+    }
+    const looped = lastMediaTime > 0.8 && time + 0.35 < lastMediaTime && duration - lastMediaTime < 1.5;
+    const nearEnd = time > 0.45 && duration - time <= 0.2;
+    lastMediaTime = time;
+    if ((looped || nearEnd) && !advancing) {
+        if (handledThisEnding && Date.now() - lastAdvanceAt < 1500) return;
+        handledThisEnding = true;
+        onShortComplete(token);
+    }
+}
+function onShortComplete(token) {
+    if (token !== finishToken || !applicationIsOn) return;
+    amountOfPlays++;
+    if (amountOfPlays < amountOfPlaysToSkip) {
+        advancing = true;
+        lastMediaTime = 0;
+        if (currentVideoElement) {
+            currentVideoElement.currentTime = 0;
+            currentVideoElement.play().catch(() => {});
+        }
+        setTimeout(() => { advancing = false; }, 500);
+        return;
+    }
+    amountOfPlays = 0;
+    console.log("[YT+] Short ended, scrolling to next short...");
+    goToAdjacentShort(scrollDirection);
+}
+function bindShortWatcher(video) {
+    finishToken++;
+    const token = finishToken;
+    const onEnded = (event) => {
+        event.preventDefault();
+        if (token !== finishToken || handledThisEnding) return;
+        handledThisEnding = true;
+        onShortComplete(token);
+    };
+    const onTime = () => onShortProgress(token);
+    video.addEventListener("ended", onEnded);
+    video.addEventListener("timeupdate", onTime);
+    video._ytplusCleanup = () => {
+        video.removeEventListener("ended", onEnded);
+        video.removeEventListener("timeupdate", onTime);
+    };
+    disableShortLoop(video);
+}
+function checkForNewShort() {
     if (!isShortsPage()) {
         removeSpeedUI();
+        unbindShortWatcher(boundVideo);
+        boundVideo = null;
+        boundSrc = "";
         return;
     }
     refreshShortsSpeedUI();
-    if (!applicationIsOn)
+    const video = getActiveShortVideo();
+    if (!video) return;
+    currentVideoElement = video;
+    if (!applicationIsOn) return;
+    const src = video.currentSrc || video.src || "";
+    if (video !== boundVideo || (src && src !== boundSrc)) {
+        unbindShortWatcher(boundVideo);
+        boundVideo = video;
+        boundSrc = src;
+        lastMediaTime = 0;
+        handledThisEnding = false;
+        const active = findActiveSequenceItem();
+        currentShortId = active?.id || src;
+        console.log("[YT+] Current Short: ", currentShortId);
+        bindShortWatcher(video);
         return;
-    const currentShort = findShortContainer();
-    if (!currentShort)
-        return;
-    if (currentShort?.id != currentShortId) {
-        if (scrollTimeout)
-            clearTimeout(scrollTimeout);
-        const previousShort = currentVideoElement;
-        if (previousShort) {
-            previousShort.removeEventListener("ended", shortEnded);
-            previousShort._hasEndEvent = false;
-        }
-        currentShortId = parseInt(currentShort.id);
-        currentVideoElement = currentShort.querySelector("video");
-        if (currentVideoElement == null) {
-            let l = 0;
-            while (currentVideoElement == null) {
-                currentVideoElement = currentShort.querySelector("video");
-                if (l > MAX_RETRIES) {
-                    let prevShortId = currentShortId;
-                    currentShortId = null;
-                    console.log("[YT+] Video element not found, scrolling to next short...");
-                    return scrollToNextShort(prevShortId);
-                }
-                await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
-                l++;
-            }
-        }
-        console.log("[YT+] Current ID of Short: ", currentShortId);
-        console.log("[YT+] Adding event listener to video element...");
-        currentVideoElement.addEventListener("ended", shortEnded);
-        currentVideoElement._hasEndEvent = true;
     }
-    if (currentVideoElement?.hasAttribute("loop") && applicationIsOn) {
-        currentVideoElement.removeAttribute("loop");
-    }
+    disableShortLoop(video);
 }
-function shortEnded(e) {
-    e.preventDefault();
-    if (!applicationIsOn)
-        return stopAutoScrolling();
-    console.log("[YT+] Short ended, scrolling to next short...");
-    amountOfPlays++;
-    if (amountOfPlays >= amountOfPlaysToSkip) {
-        amountOfPlays = 0;
-        scrollToNextShort(currentShortId);
-    } else {
-        currentVideoElement.play();
-    }
-}
-async function scrollToNextShort(prevShortId = null) {
-    if (!applicationIsOn)
-        return stopAutoScrolling();
-    if (scrollTimeout)
-        clearTimeout(scrollTimeout);
-    scrollTimeout = setTimeout(async () => {
-        if (prevShortId != null && currentShortId != prevShortId)
-            return;
-        const nextShortContainer = await waitForNextShort();
-        if (nextShortContainer == null && isShortsPage())
-            return window.location.reload();
-        if (currentVideoElement) {
-            currentVideoElement.removeEventListener("ended", shortEnded);
-            currentVideoElement._hasEndEvent = false;
-        }
-        nextShortContainer.scrollIntoView({
-            behavior: "smooth",
-            block: "nearest",
-            inline: "start",
-        });
-        checkForNewShort();
-    }, 0);
-}
-function findShortContainer(id = null) {
-    let shorts = [];
-    for (let i = 0; i < VIDEOS_LIST_SELECTORS.length; i++) {
-        const shortList = [
-            ...document.querySelectorAll(VIDEOS_LIST_SELECTORS[i]),
-        ];
-        if (shortList.length > 0) {
-            shorts = [...shortList];
-            break;
-        }
-    }
-    if (id != null) {
-        if (shorts.length === 0)
-            return document.getElementById(id);
-        const short = shorts.find((short) => short.id == id.toString());
-        if (short)
-            return short;
-    }
-    if (shorts.length === 0)
-        return document.getElementById(currentShortId || 0);
-    return id > 1
-        ? shorts[id]
-        : (shorts.find((short) => 
-            short.hasAttribute("is-active") ||
-            short.querySelector(CURRENT_SHORT_SELECTOR) ||
-            short.querySelector("[is-active]")) ||
-            shorts[0]);
-}
-async function waitForNextShort(retries = 5, delay = 500) {
-    if (!isShortsPage())
-        return null;
-    for (let i = 0; i < retries; i++) {
-        const nextShort = findShortContainer(currentShortId + scrollDirection);
-        if (nextShort)
-            return nextShort;
-        window.scrollBy(0, 100);
-        await new Promise((r) => setTimeout(r, delay));
-        window.scrollBy(0, -100);
-        await new Promise((r) => setTimeout(r, delay));
-    }
-    console.log("[YT+] The next short has not loaded in, reloading page...");
-    return null;
+function scrollToNextShort(direction = scrollDirection) {
+    goToAdjacentShort(direction);
 }
 function isShortsPage() {
     const path = window.location.pathname;
@@ -732,22 +841,22 @@ function checkShortsSpeedKeys(keys, event) {
 (function shortsScrollKeyListener() {
     document.addEventListener('keydown', function(e) {
         if (!e.key) return;
-        if (!isShortsPage() || !currentVideoElement) return;
+        if (!isShortsPage()) return;
         // Проверяем, включена ли функция прокрутки
         if (!shortsScrollEnabled) return;
+        const target = e.target;
+        if (target && (target.isContentEditable || /^(input|textarea|select)$/i.test(target.tagName))) return;
         
         // Проверяем комбинацию для прокрутки вниз (следующий Short)
         if (checkShortsScrollKeys(shortsScrollDownShortcut, e)) {
             e.preventDefault();
-            scrollDirection = 1;
-            scrollToNextShort(currentShortId);
+            goToAdjacentShort(1);
         }
         
         // Проверяем комбинацию для прокрутки вверх (предыдущий Short)
         if (checkShortsScrollKeys(shortsScrollUpShortcut, e)) {
             e.preventDefault();
-            scrollDirection = -1;
-            scrollToNextShort(currentShortId);
+            goToAdjacentShort(-1);
         }
     });
 })();
